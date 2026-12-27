@@ -27,9 +27,26 @@ const CATS = {
 const BLOCK = /cricket|क्रिकेट|\bipl\b|bollywood|बॉलीवुड|\bmovie|box office|फिल्म|अभिनेत|\bmurder|हत्या|\brape\b|दुष्कर्म|गोलीबारी|shot dead|गिरफ्तार|arrested|चुनाव|election|horoscope|राशिफल/i;
 
 const cache = new Map();
-const decode = s => s.replace(/<!\[CDATA\[|\]\]>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+const notified = new Set();
+const decode = s => s.replace(/<![CDATA[|]]>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
   .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&amp;/g, '&').trim();
 const tag = (x, t) => decode((x.match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)</${t}>`)) || [])[1] || '');
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+async function sendTelegram(text) {
+  const token = process.env.TG_BOT_TOKEN;
+  const chatId = process.env.TG_CHAT_ID;
+  if (!token || !chatId) throw new Error('TG_BOT_TOKEN or TG_CHAT_ID missing in Render Environment');
+  const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true }),
+    signal: AbortSignal.timeout(10000)
+  });
+  const d = await r.json();
+  if (!d.ok) throw new Error(d.description || 'Telegram API error');
+  return d;
+}
 
 async function news(id, custom, fresh) {
   const cat = CATS[id];
@@ -37,7 +54,7 @@ async function news(id, custom, fresh) {
   const key = id + terms.join();
   const hit = cache.get(key);
   if (!fresh && hit && Date.now() - hit.at < 300000) return hit.items;
-  const q = terms.map(t => `(${t})`).join(' OR ') + ' when:14d';
+  const q = terms.map(t => `(${t})`).join(' OR ') + ' when:1d';
   const r = await fetch(`https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=hi&gl=IN&ceid=IN:hi`, { signal: AbortSignal.timeout(10000) });
   if (!r.ok) throw new Error('Google News returned ' + r.status);
   const xml = await r.text();
@@ -50,6 +67,36 @@ async function news(id, custom, fresh) {
   if (cache.size > 200) cache.clear();
   cache.set(key, { at: Date.now(), items });
   return items;
+}
+
+async function checkAndNotify() {
+  const alertCats = ['bseb', 'naukri', 'admit', 'result', 'yojana', 'scholarship', 'bhumi', 'praman'];
+  const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+  let sentCount = 0;
+
+  for (const id of alertCats) {
+    try {
+      const items = await news(id, '', true);
+      for (const item of items) {
+        const pubTime = new Date(item.date).getTime();
+        const key = item.title.slice(0, 80);
+        if (pubTime >= twoHoursAgo && !notified.has(key)) {
+          notified.add(key);
+          if (notified.size > 500) notified.clear();
+          const msg = `🔥 <b>${esc(CATS[id].label)}</b>\n\n` +
+            `${esc(item.title)}\n` +
+            `📰 <i>${esc(item.source)}</i>\n\n` +
+            `👉 <a href="https://sabkora-news-agent.onrender.com">App Kholo &amp; Post Banao</a>`;
+          await sendTelegram(msg);
+          sentCount++;
+          if (sentCount >= 5) return { ok: true, sent: sentCount };
+        }
+      }
+    } catch (e) {
+      console.error('Alert check error for', id, e.message);
+    }
+  }
+  return { ok: true, sent: sentCount };
 }
 
 async function gemini(apiKey, model, prompt, search) {
@@ -93,7 +140,7 @@ Order: a highlighted box "Quick Overview / मुख्य जानकारी
   const title = (head.match(/TITLE:\s*(.+)/)?.[1] || headline).trim();
   const meta = [...(head.match(/META:\s*(.+)/)?.[1] || title).trim()].slice(0, 150).join('');
   if (['naukri', 'admit', 'scholarship', 'praman', 'guides'].includes(id)) {
-    const url = /^https:\/\/(www\.)?sabkora\.in[^"<>\s]*$/.test(toolUrl) ? toolUrl : 'https://sabkora.in';
+    const url = /^https:\/\/(www\.)?sabkora\.in[^"<>\s]*$/.test(toolUrl) ? toolUrl : '[https://sabkora.in](https://sabkora.in)';
     const cta = `<div style="border:2px dashed #0b4f9c;border-radius:10px;padding:14px;margin:20px 0;background:#eef5ff;color:#1a1a1a"><b>फॉर्म भरने से पहले:</b> फोटो, सिग्नेचर और PDF का साइज़ <a href="${url}" style="color:#0b4f9c;font-weight:bold">sabkora.in के Photo &amp; PDF Tool</a> से सही करें।</div>`;
     const faq = html.search(/<h2[^>]*>[^<]*FAQ/i);
     html = faq < 0 ? html + cta : html.slice(0, faq) + cta + html.slice(faq);
@@ -115,6 +162,13 @@ http.createServer(async (req, res) => {
       const id = u.searchParams.get('cat');
       if (!Object.hasOwn(CATS, id)) return send(res, 400, { error: 'Unknown category' });
       return send(res, 200, await news(id, u.searchParams.get('kw'), u.searchParams.has('fresh')));
+    }
+    if (u.pathname === '/api/test-tg') {
+      await sendTelegram('✅ <b>Sabkora AI News Agent</b> Telegram Alert chalu ho gaya hai!');
+      return send(res, 200, { ok: true, message: 'Test message sent to Telegram!' });
+    }
+    if (u.pathname === '/api/check-news') {
+      return send(res, 200, await checkAndNotify());
     }
     if (u.pathname === '/api/generate' && req.method === 'POST') {
       let raw = '';
