@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sabkora AI News Agent</title>
+<link href="https://fonts.googleapis.com/css2?family=Mukta:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f3f6fb;--card:#fff;--ink:#14233b;--mute:#5d6b82;--line:#d8e0ee;--blue:#0b4f9c;--link:#0b4f9c;--org:#f47b20}
+.dark{--bg:#0c1524;--card:#15223a;--ink:#e8eef9;--mute:#9dabc4;--line:#2a3a59;--link:#8cc0ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Mukta,system-ui,sans-serif}
+header{background:var(--blue);color:#fff;border-bottom:4px solid var(--org);padding:10px 14px;display:flex;justify-content:space-between;align-items:center}
+h1{font-size:1.2rem;margin:0}main{max-width:760px;margin:auto;padding:12px}
+nav{display:flex;gap:6px;overflow-x:auto;padding:4px 0}
+button,.btn{font:inherit;font-weight:600;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:6px 12px;cursor:pointer;white-space:nowrap}
+button.on{background:var(--blue);color:#fff;border-color:var(--blue)}button.go{background:var(--org);border-color:var(--org);color:#1a1a1a}
+input,textarea{font:inherit;width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+article{background:var(--card);border:1px solid var(--line);border-left:5px solid var(--org);border-radius:10px;padding:12px;margin:10px 0}
+h3{font-size:1.05rem;margin:4px 0}a{color:var(--link)}small{color:var(--mute)}
+.badge{background:var(--blue);color:#fff;border-radius:4px;padding:1px 7px;font-size:.75rem}
+.row{display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap}.title{display:flex;gap:8px;justify-content:space-between;align-items:center;border-top:1px dashed var(--line);padding:6px 0}
+dialog{width:min(760px,96vw);height:92vh;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:12px}
+iframe{width:100%;height:55vh;border:1px solid var(--line);background:#fff;border-radius:8px}textarea.code{height:55vh;font:13px monospace}
+</style>
+</head>
+<body>
+<header><h1>Sabkora AI News Agent</h1><button id="theme">Light / Dark</button></header>
+<main>
+<nav id="views"></nav>
+<section id="feed">
+  <div class="row"><input id="search" placeholder="Search news, जैसे: scholarship, BPSC" style="flex:1"><button class="go" id="refresh">Refresh Trends</button></div>
+  <nav id="tabs"></nav><p id="status" role="status"></p><div id="list"></div>
+</section>
+<section id="drafts" hidden></section>
+<section id="settings" hidden></section>
+</main>
+<dialog id="post"></dialog>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem('sk_' + k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem('sk_' + k, JSON.stringify(v)); return true; } catch { alert('Browser storage is full or blocked. Delete old drafts.'); return false; } };
+let cats = [], items = [], shown = [], current = 'all', seq = 0;
+const cfg = load('cfg', { key: '', model: 'gemini-flash-latest', tool: 'https://sabkora.in', kw: {} });
+const label = id => cats.find(c => c.id === id).label;
+
+const GUIDES = ['Online form के लिए photo और signature का साइज़ कैसे सेट करें', 'Form upload के लिए PDF का साइज़ कम कैसे करें', 'आवेदन के लिए documents की एक PDF कैसे बनाएं']
+  .map(title => ({ cat: 'guides', title, source: 'Evergreen guide', link: '', date: '' }));
+
+function titles(n) {
+  const head = n.title.split(/[|:]| - /)[0].trim();
+  const fit = suffix => {
+    let t = '';
+    for (const w of head.split(/\s+/)) { if ((t + ' ' + w + suffix).length > 64) break; t = (t + ' ' + w).trim(); }
+    return (t || head.slice(0, 64 - suffix.length)) + suffix;
+  };
+  return [fit(': पूरी जानकारी'), fit(' | ताज़ा अपडेट 2026'), fit(' – ऐसे चेक करें')];
+}
+const ago = d => {
+  if (!d) return '';
+  const m = Math.max(1, Math.round((Date.now() - new Date(d)) / 60000));
+  const [v, u] = m < 60 ? [m, 'minute'] : m < 1440 ? [Math.round(m / 60), 'hour'] : [Math.round(m / 1440), 'day'];
+  return `${v} ${u}${v > 1 ? 's' : ''} ago (${new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })})`;
+};
+
+async function fetchNews(fresh) {
+  const mine = ++seq;
+  $('#status').textContent = 'Fetching trends…'; $('#list').innerHTML = '';
+  const ids = current === 'all' ? cats.map(c => c.id) : [current];
+  const res = await Promise.allSettled(ids.map(async id => {
+    const q = new URLSearchParams({ cat: id });
+    if (cfg.kw[id]) q.set('kw', cfg.kw[id]);
+    if (fresh) q.set('fresh', 1);
+    const r = await fetch('/api/news?' + q); const d = await r.json();
+    if (!r.ok) throw Error(d.error); return d;
+  }));
+  if (mine !== seq) return;
+  const seen = new Set();
+  items = res.flatMap(r => r.value || []).filter(n => !seen.has(n.title) && seen.add(n.title))
+    .sort((a, b) => new Date(b.date) - new Date(a.date));
+  if (ids.includes('guides')) items.push(...GUIDES);
+  const failed = res.filter(r => r.status === 'rejected').length;
+  render(failed ? `${failed} categories failed to load. Press Refresh Trends to retry. ` : '');
+}
+
+function render(warn = '') {
+  const q = $('#search').value.toLowerCase();
+  shown = items.filter(n => (n.title + n.source).toLowerCase().includes(q));
+  $('#status').textContent = warn + (shown.length ? `${shown.length} updates` : 'No matching updates. Try another keyword or category.');
+  $('#list').innerHTML = shown.map((n, i) => {
+    n.titles ||= titles(n);
+    return `<article><span class="badge">${esc(label(n.cat))}</span> <small>${esc(n.source)} ${ago(n.date)}</small>
+    <h3>${n.link.startsWith('https://') ? `<a href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.title)}</a>` : esc(n.title)}</h3>
+    ${n.titles.map((t, j) => `<div class="title"><span><span class="badge">${esc(label(n.cat))}</span> ${esc(t)}</span><button data-act="copyT" data-i="${i}" data-j="${j}">Copy Title</button></div>`).join('')}
+    <div class="row"><button class="go" data-act="gen" data-i="${i}">Generate Full Post</button><button data-act="saveT" data-i="${i}">Save titles</button></div></article>`;
+  }).join('');
+}
+
+async function copy(text, btn) {
+  try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied'; } catch { prompt('Copy this:', text); }
+}
+function addDraft(d) { return save('drafts', [{ ...d, at: Date.now() }, ...load('drafts', [])].slice(0, 50)); }
+
+async function generate(n, btn) {
+  if (!cfg.key) { show('settings'); return alert('Add your Gemini API key first.'); }
+  btn.disabled = true; btn.textContent = 'Writing post… up to a minute';
+  try {
+    const r = await fetch('/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': cfg.key },
+      body: JSON.stringify({ cat: n.cat, headline: n.title, date: n.date, model: cfg.model, toolUrl: cfg.tool }) });
+    const d = await r.json(); if (!r.ok) throw Error(d.error);
+    addDraft(d); openPost(d);
+  } catch (e) { alert(e.message); }
+  btn.disabled = false; btn.textContent = 'Generate Full Post';
+}
+
+let post;
+function openPost(p) {
+  post = p;
+  post.full = `<!-- Title: ${p.title.replace(/--/g, '-')}\nMeta: ${p.meta.replace(/--/g, '-')}\nLabels: ${p.labels} -->\n${p.html}`;
+  $('#post').innerHTML = `<div class="row"><button data-act="close">Close</button></div>
+  ${p.verified ? '' : '<p><b>Search check was unavailable. Verify every fact before publishing.</b></p>'}
+  ${[['Title', 'title'], ['Meta description', 'meta'], ['Labels', 'labels']].map(([n, k]) => `<div class="title"><span><small>${n}</small><br>${esc(p[k])}</span><button data-act="copyP" data-k="${k}">Copy</button></div>`).join('')}
+  <div class="row"><button class="on" data-act="tab" data-t="prev">Live Preview</button><button data-act="tab" data-t="code">Raw HTML Code</button><button class="go" data-act="copyP" data-k="full">Copy HTML</button></div>
+  <iframe id="prev" sandbox="allow-popups" title="Preview"></iframe><textarea id="code" class="code" readonly hidden></textarea>
+  <p><small>Check dates and links against official sites before publishing.</small></p>
+  ${(p.sources || []).filter(s => /^https:/.test(s.uri)).map(s => `<div><a href="${esc(s.uri)}" target="_blank" rel="noopener">${esc(s.title)}</a></div>`).join('')}`;
+  $('#prev').srcdoc = `<meta charset="utf-8"><base target="_blank"><body style="font-family:sans-serif;padding:8px;line-height:1.6">${p.html}`;
+  $('#code').value = post.full;
+  $('#post').showModal();
+}
+
+function show(v) {
+  ['feed', 'drafts', 'settings'].forEach(id => $('#' + id).hidden = id !== v);
+  document.querySelectorAll('#views button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+  if (v === 'drafts') $('#drafts').innerHTML = load('drafts', []).map((d, i) => `<article><span class="badge">${esc(d.labels)}</span> <small>${new Date(d.at).toLocaleString('en-IN')}</small><h3>${esc(d.title)}</h3>
+    ${(d.titles || []).map(t => `<div>${esc(t)}</div>`).join('')}
+    <div class="row">${d.html ? `<button data-act="open" data-i="${i}">Open post</button>` : `<button data-act="copyD" data-i="${i}">Copy titles</button>`}<button data-act="del" data-i="${i}">Delete</button></div></article>`).join('') || '<p>No drafts yet. Save titles or generate a post from News.</p>';
+  if (v === 'settings') $('#settings').innerHTML = `<p><label>Gemini API key<input id="key" type="password" value="${esc(cfg.key)}"></label><small>Saved in this browser. Sent to your server only to generate posts.</small></p>
+    <p><label>Model<input id="model" value="${esc(cfg.model)}"></label></p><p><label>Photo &amp; PDF tool link<input id="tool" value="${esc(cfg.tool)}"></label></p>
+    <h3>Search keywords (comma separated)</h3>${cats.map(c => `<p><label>${esc(c.label)}<textarea data-kw="${c.id}" rows="2">${esc(cfg.kw[c.id] || c.kw)}</textarea></label></p>`).join('')}
+    <button class="go" data-act="saveS">Save settings</button>`;
+}
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const { act, i, j, k, v, c, t } = b.dataset, n = shown[i];
+  if (v) show(v);
+  if (c) { current = c; document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b)); fetchNews(); }
+  if (act === 'copyT') copy(n.titles[j], b);
+  if (act === 'saveT' && addDraft({ title: n.title, titles: n.titles, labels: label(n.cat) })) b.textContent = 'Saved';
+  if (act === 'gen') generate(n, b);
+  if (act === 'copyP') copy(post[k], b);
+  if (act === 'close') $('#post').close();
+  if (act === 'tab') { $('#prev').hidden = t !== 'prev'; $('#code').hidden = t !== 'code'; document.querySelectorAll('[data-act=tab]').forEach(x => x.classList.toggle('on', x === b)); }
+  if (act === 'open') openPost(load('drafts', [])[i]);
+  if (act === 'copyD') copy(load('drafts', [])[i].titles.join('\n'), b);
+  if (act === 'del' && confirm('Delete this draft?')) { const d = load('drafts', []); d.splice(i, 1); save('drafts', d); show('drafts'); }
+  if (act === 'saveS') {
+    ['key', 'model', 'tool'].forEach(f => cfg[f] = $('#' + f).value.trim());
+    cfg.kw = {};
+    document.querySelectorAll('[data-kw]').forEach(el => { const val = el.value.trim(); if (val && val !== cats.find(x => x.id === el.dataset.kw).kw) cfg.kw[el.dataset.kw] = val; });
+    if (save('cfg', cfg)) { b.textContent = 'Saved'; fetchNews(); }
+  }
+});
+$('#search').oninput = () => render();
+$('#refresh').onclick = () => fetchNews(true);
+$('#theme').onclick = () => save('dark', document.documentElement.classList.toggle('dark'));
+if (load('dark', matchMedia('(prefers-color-scheme: dark)').matches)) document.documentElement.classList.add('dark');
+
+$('#views').innerHTML = [['feed', 'News'], ['drafts', 'Saved Drafts'], ['settings', 'Settings']].map(([v, n]) => `<button data-v="${v}">${n}</button>`).join('');
+fetch('/api/categories').then(r => r.json()).then(d => {
+  cats = d;
+  $('#tabs').innerHTML = [{ id: 'all', label: 'All' }, ...d].map(c => `<button data-c="${c.id}" class="${c.id === 'all' ? 'on' : ''}">${esc(c.label)}</button>`).join('');
+  show('feed'); fetchNews();
+}).catch(() => $('#status').textContent = 'Server not reachable. Start it with npm start, then reload.');
+</script>
+</body>
+</html>
